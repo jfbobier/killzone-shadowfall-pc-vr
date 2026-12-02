@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/backend/spirv/emit_spirv_mv.h" // VR (multiview)
 #include "shader_recompiler/backend/spirv/emit_spirv_instructions.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
 #include "shader_recompiler/ir/debug_print.h"
@@ -186,10 +187,69 @@ static void EmitFragmentMotion(EmitContext& ctx) {
                     ctx.OpSelect(f32_type, front, dy, zero), valid, depth}));
 }
 
+// flat2vr: UI draws (the rasterizer sets push data vr_ui for the UI vertex shaders) are scaled about the clip-space centre,
+// so the HUD fits inside the part of the picture the headset layer shows (w == 1: UI and full-screen passes).
+static void EmitVrUi(EmitContext& ctx) {
+    if (ctx.hw_stage != HwStage::Vertex ||
+        (ctx.sw_stage != SwStage::Vertex && ctx.sw_stage != SwStage::TessellationEval) ||
+        ctx.runtime_info.hw.vs.clip_disable || !Sirit::ValidId(ctx.output_position)) {
+        return;
+    }
+    const Id f32{ctx.F32[1]};
+    const Id vec4{ctx.F32[4]};
+    const Id vec4_pointer{ctx.TypePointer(spv::StorageClass::PushConstant, vec4)};
+    const Id ui{ctx.OpLoad(vec4, ctx.OpAccessChain(vec4_pointer, ctx.push_data_block,
+                                                   ctx.ConstU32(PushData::VrUiIndex)))};
+    const Id on{ctx.OpCompositeExtract(f32, ui, 1u)};
+    // The transform (push data vr_hud): (x, y, 1) -> (X, Y, W) by a 3x3; the vertex becomes (X, Y, z W, W). A uniform scale
+    // is diag(s, s, 1); the head camera's world-locked HUD is a homography (the game's screen -> the head's picture, W = the
+    // panel's depth, so the multiview eye offset then gives it its stereo depth).
+    std::array<Id, 3> rows;
+    for (u32 r = 0; r < 3; ++r) {
+        rows[r] = ctx.OpLoad(vec4, ctx.OpAccessChain(vec4_pointer, ctx.push_data_block, ctx.ConstU32(PushData::VrHudIndex + r)));
+    }
+    const Id position{ctx.OpLoad(vec4, ctx.output_position)};
+    const Id w{ctx.OpCompositeExtract(f32, position, 3u)};
+    const Id zero{ctx.Constant(f32, 0.0f)};
+    const Id one{ctx.Constant(f32, 1.0f)};
+    // Full-canvas passes (quad corners or the full-screen triangle: |x| >= 1 and |y| >= 1 at every vertex) keep their
+    // place: some UI shaders (239eaa3a) also draw full-canvas composites, which must not shrink the whole picture.
+    const Id edge{ctx.Constant(f32, 0.999f)};
+    const Id px{ctx.OpCompositeExtract(f32, position, 0u)};
+    const Id py{ctx.OpCompositeExtract(f32, position, 1u)};
+    // VR (Killzone): vr_ui.z != 0 keeps corners (draws of unknown shaders: full-screen passes); the HUD's own shaders
+    // (vr_ui.z == 0) move every vertex, so HUD lines ending at the canvas corners are not stretched.
+    const Id keep_corners{ctx.OpFOrdNotEqual(ctx.U1[1], ctx.OpCompositeExtract(f32, ui, 2u), zero)};
+    const Id corner{ctx.OpLogicalAnd(ctx.U1[1], keep_corners,
+                                     ctx.OpLogicalAnd(ctx.U1[1],
+                                                      ctx.OpFOrdGreaterThanEqual(ctx.U1[1], ctx.OpFAbs(f32, px), edge),
+                                                      ctx.OpFOrdGreaterThanEqual(ctx.U1[1], ctx.OpFAbs(f32, py), edge)))};
+    const Id apply{ctx.OpLogicalAnd(ctx.U1[1],
+                                    ctx.OpLogicalAnd(ctx.U1[1], ctx.OpFOrdNotEqual(ctx.U1[1], on, zero),
+                                                     ctx.OpFOrdEqual(ctx.U1[1], w, one)),
+                                    ctx.OpLogicalNot(ctx.U1[1], corner))};
+    std::array<Id, 3> t;
+    for (u32 r = 0; r < 3; ++r) {
+        const Id a = ctx.OpCompositeExtract(f32, rows[r], 0u);
+        const Id b = ctx.OpCompositeExtract(f32, rows[r], 1u);
+        const Id c = ctx.OpCompositeExtract(f32, rows[r], 2u);
+        t[r] = ctx.OpFAdd(f32, ctx.OpFAdd(f32, ctx.OpFMul(f32, a, px), ctx.OpFMul(f32, b, py)), c);
+    }
+    const Id pz{ctx.OpCompositeExtract(f32, position, 2u)};
+    const std::array<Id, 4> moved{t[0], t[1], ctx.OpFMul(f32, pz, t[2]), t[2]};
+    std::array<Id, 4> out;
+    for (u32 i = 0; i < 4; ++i) {
+        out[i] = ctx.OpSelect(f32, apply, moved[i], ctx.OpCompositeExtract(f32, position, i));
+    }
+    ctx.OpStore(ctx.output_position, ctx.OpCompositeConstruct(vec4, out));
+}
+
 void EmitEpilogue(EmitContext& ctx) {
     if (Sirit::ValidId(ctx.motion_out_cur)) {
         EmitVertexMotion(ctx);
     }
+    EmitVrUi(ctx); // VR (flat2vr)
+    Mv::EyeShift(ctx); // VR (multiview): the view's clip offset
     if (Sirit::ValidId(ctx.motion_frag_out)) {
         EmitFragmentMotion(ctx);
     }

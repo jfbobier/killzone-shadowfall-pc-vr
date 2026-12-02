@@ -43,7 +43,7 @@ public:
     }
 
     [[nodiscard]] bool Enabled() const noexcept {
-        return debug_overlay || for_upscaler;
+        return debug_overlay || for_upscaler || for_vr;
     }
 
     /// Both cameras and the scene depth of the current frame are known.
@@ -113,6 +113,7 @@ private:
     Runtime& runtime;
     bool debug_overlay = false;
     bool for_upscaler = false;
+    bool for_vr = false; ///< VR (KZSF_VR=1): the frame's world camera tells the headset its pose (vr/kz_vr.h)
     vk::UniqueDescriptorSetLayout motion_desc_layout;
     vk::UniquePipelineLayout motion_pipeline_layout;
     vk::UniquePipeline motion_pipeline;

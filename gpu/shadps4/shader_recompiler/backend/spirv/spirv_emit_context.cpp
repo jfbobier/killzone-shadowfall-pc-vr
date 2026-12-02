@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "shader_recompiler/backend/spirv/emit_spirv_mv.h" // VR (multiview)
 #include "common/assert.h"
 #include "common/div_ceil.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
@@ -181,6 +182,7 @@ void EmitContext::DefineInterfaces() {
     DefinePushDataBlock();
     DefineInputs();
     DefineOutputs();
+    Mv::Define(*this); // VR (multiview): the view index
 }
 
 const VectorIds& GetAttributeType(EmitContext& ctx, AmdGpu::NumberFormat fmt) {
@@ -775,7 +777,10 @@ void EmitContext::DefineOutputs() {
 void EmitContext::DefinePushDataBlock() {
     // Create push constants block for instance steps rates
     const Id struct_type{Name(TypeStruct(F32[1], F32[1], F32[1], F32[1], U32[4], U32[4], U32[4],
-                                         U32[4], U32[4], U32[4], U32[2], U32[1], U32[1]),
+                                         U32[4], U32[4], U32[4], U32[2], U32[1], U32[1],
+                                         F32[4], // VR: vr_ui
+                                         F32[4], F32[4], U32[1], U32[1], U32[2], // VR: vr_delta, vr_eye
+                                         F32[4], F32[4], F32[4]), // VR: vr_hud rows
                               "AuxData")};
     Decorate(struct_type, spv::Decoration::Block);
     MemberName(struct_type, PushData::XOffsetIndex, "xoffset");
@@ -804,6 +809,22 @@ void EmitContext::DefinePushDataBlock() {
     MemberDecorate(struct_type, PushData::MotionParamIndex, spv::Decoration::Offset, 120U);
     MemberName(struct_type, PushData::SceneSizeIndex, "scene_size");
     MemberDecorate(struct_type, PushData::SceneSizeIndex, spv::Decoration::Offset, 124U);
+    MemberName(struct_type, PushData::VrUiIndex, "vr_ui");                                    // VR
+    MemberDecorate(struct_type, PushData::VrUiIndex, spv::Decoration::Offset, 128U);           // VR
+    for (u32 view = 0; view < 2; ++view) { // VR (multiview): the views' clip offsets, the compute eye
+        MemberName(struct_type, PushData::VrDeltaIndex + view, "vr_delta");
+        MemberDecorate(struct_type, PushData::VrDeltaIndex + view, spv::Decoration::Offset, 144U + 16U * view);
+    }
+    MemberName(struct_type, PushData::VrEyeIndex, "vr_eye");
+    MemberDecorate(struct_type, PushData::VrEyeIndex, spv::Decoration::Offset, 176U);
+    MemberName(struct_type, PushData::VrEyeIndex + 1, "vr_pad2");
+    MemberDecorate(struct_type, PushData::VrEyeIndex + 1, spv::Decoration::Offset, 180U);
+    MemberName(struct_type, PushData::VrEyeIndex + 2, "vr_pad3");
+    MemberDecorate(struct_type, PushData::VrEyeIndex + 2, spv::Decoration::Offset, 184U);
+    for (u32 row = 0; row < 3; ++row) { // VR (flat2vr): the UI vertex transform
+        MemberName(struct_type, PushData::VrHudIndex + row, "vr_hud");
+        MemberDecorate(struct_type, PushData::VrHudIndex + row, spv::Decoration::Offset, 192U + 16U * row);
+    }
     push_data_block = DefineVar(struct_type, spv::StorageClass::PushConstant);
     Name(push_data_block, "push_data");
     interfaces.push_back(push_data_block);
@@ -995,7 +1016,8 @@ Id ImageType(EmitContext& ctx, const ImageResource& desc, Id sampled_type) {
     case AmdGpu::ImageType::Color1DArray:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim1D, false, true, false, sampled, format);
     case AmdGpu::ImageType::Color2D:
-        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, false, false, sampled, format);
+        return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, Mv::ArrayedImage(type), false, sampled, // VR
+                             format);
     case AmdGpu::ImageType::Color2DArray:
         return ctx.TypeImage(sampled_type, spv::Dim::Dim2D, false, true, false, sampled, format);
     case AmdGpu::ImageType::Color2DMsaa:
@@ -1037,6 +1059,7 @@ void EmitContext::DefineImagesAndSamplers() {
             .sampled_type = is_storage ? sampled_type : TypeSampledImage(image_type),
             .image_type = image_type,
             .view_type = sharp.GetViewType(image_desc.is_array),
+            .vr_array = Mv::ArrayedImage(sharp.GetViewType(image_desc.is_array)), // VR (multiview)
             .is_integer = is_integer,
             .is_storage = is_storage,
             .mip_fallback_mode = mip_fallback_mode,

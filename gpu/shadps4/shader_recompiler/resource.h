@@ -218,6 +218,10 @@ struct PushData {
     static constexpr u32 BufOffsetIndex = UdRegsIndex + NUM_USER_DATA_REGS / 4;
     static constexpr u32 MotionParamIndex = BufOffsetIndex + NUM_BUFFERS / 16 + 1;
     static constexpr u32 SceneSizeIndex = MotionParamIndex + 1;
+    static constexpr u32 VrUiIndex = SceneSizeIndex + 1;  // VR (flat2vr): UI scale vec4
+    static constexpr u32 VrDeltaIndex = VrUiIndex + 1;  // VR (multiview): the two views' clip offsets, a vec4 each
+    static constexpr u32 VrEyeIndex = VrDeltaIndex + 2;   // VR (multiview): the eye a compute dispatch writes
+    static constexpr u32 VrHudIndex = VrEyeIndex + 3;     // VR (flat2vr): UI vertex transform, 3 rows (vec4 each)
 
     float xoffset;
     float yoffset;
@@ -227,13 +231,20 @@ struct PushData {
     std::array<u8, NUM_BUFFERS> buf_offsets;
     u32 motion_param; ///< gow3: object motion parameter index (0: off)
     u32 scene_size; ///< reduced width | height << 16; zero means native pixel coordinates
+    std::array<float, 4> vr_ui{}; ///< VR: x = UI scale, y = nonzero: scale this draw's w = 1 vertex positions (x, y) about 0
+    std::array<float, 8> vr_delta{}; ///< VR (multiview): clip offset added to perspective positions per view (twin pipelines)
+    u32 vr_eye = 0;                  ///< VR (multiview): the eye a compute dispatch writes (layer of its two-layer images)
+    u32 vr_pad2[3] = {};
+    std::array<float, 12> vr_hud{}; ///< VR: with vr_ui.y != 0, the UI vertex (x, y, 1) -> (X, Y, W): rows of a 3x3 (xyz of each vec4)
 
     void AddOffset(u32 binding, u32 offset) {
         ASSERT(offset < 256 && binding < buf_offsets.size());
         buf_offsets[binding] = offset;
     }
 };
-static_assert(sizeof(PushData) <= 128,
-              "PushData size is greater than minimum size guaranteed by Vulkan spec");
+static_assert(offsetof(PushData, vr_ui) == 128 && offsetof(PushData, vr_delta) == 144 &&
+              offsetof(PushData, vr_eye) == 176 && offsetof(PushData, vr_hud) == 192); // VR: SPIR-V block offsets
+static_assert(sizeof(PushData) <= 256, // VR: past the 128 bytes Vulkan guarantees (every desktop GPU has 256)
+              "PushData size is greater than the push constant size of desktop GPUs");
 
 } // namespace Shader

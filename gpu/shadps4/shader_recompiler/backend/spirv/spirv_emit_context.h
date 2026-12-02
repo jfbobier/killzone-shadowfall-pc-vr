@@ -252,6 +252,8 @@ public:
     Id vertex_index{};
     Id instance_id{};
     Id push_data_block{};
+    Id vr_view_index{}; ///< VR (multiview): gl_ViewIndex
+    Id vr_multiview{};  ///< VR (multiview): specialisation constant 200, the multiview twin
     // gow3: object motion vectors (runtime_info.h, MotionVectors).
     Id motion_out_cur{};
     Id motion_out_prev{};
@@ -320,6 +322,7 @@ public:
         bool is_integer = false;
         bool is_storage = false;
         MipStorageFallbackMode mip_fallback_mode{};
+        bool vr_array = false; ///< VR (multiview): a plain 2D image declared as a 2D array (emit_spirv_mv.h)
     };
 
     enum class PointerType : u32 {

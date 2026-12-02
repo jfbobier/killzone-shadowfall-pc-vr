@@ -1,6 +1,9 @@
 > 🎮 **Interested in my work? Check out my portfolio → [lesca-191204.github.io](https://lesca-191204.github.io)**<br>
 > ¿Te interesa mi trabajo? Mirá mi portfolio.
 
+> 🥽 **VR fork**: this repository adds a VR mode (OpenXR, head-tracked camera, native stereo) to the port. See
+> [vr/README.md](vr/README.md). Everything below is the upstream port's README.
+
 # Killzone Shadow Fall for PC
 
 **English** | [Español](#español)

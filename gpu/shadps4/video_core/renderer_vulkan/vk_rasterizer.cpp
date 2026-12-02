@@ -8,6 +8,8 @@
 #include "gow3_settings.h"
 #include "gow3_toggles.h"
 #include "video_core/renderer_vulkan/vk_frame_capture.h"
+#include "video_core/renderer_vulkan/vr/kz_vr.h" // VR
+#include "video_core/renderer_vulkan/vr/vr_multiview.h" // VR (multiview)
 #include "video_core/renderer_vulkan/vk_lighting_test.h"
 #include "video_core/renderer_vulkan/vk_pass_census.h"
 #include "common/debug.h"
@@ -1376,7 +1378,7 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     const auto& fetch_shader = pipeline->GetFetchShader();
     const auto [vertex_offset, instance_offset] = GetDrawOffsets(regs, vs_info, fetch_shader);
 
-    const vk::Pipeline handle = pipeline->Handle();
+    const vk::Pipeline handle = Vr::Multiview::Variant(pipeline->Handle(), state.view_mask); // VR (multiview)
     const vk::Pipeline square = SquarePass(*pipeline);
     const u32 num_indices = regs.num_indices;
     const u32 num_instances = regs.num_instances.NumInstances();
@@ -1512,7 +1514,7 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
 
     ASSERT(stride == (is_indexed ? sizeof(VkDrawIndexedIndirectCommand)
                                  : sizeof(VkDrawIndirectCommand)));
-    const vk::Pipeline handle = pipeline->Handle();
+    const vk::Pipeline handle = Vr::Multiview::Variant(pipeline->Handle(), state.view_mask); // VR (multiview)
     const vk::Pipeline square = SquarePass(*pipeline);
     const vk::Buffer args = buffer->Handle();
     const u64 args_offset = base;
@@ -1621,6 +1623,7 @@ void Rasterizer::DispatchRecord(const ComputePipeline* pipeline) {
             Scheduler::RecordFullBarrier(cmdbuf);
         }
     });
+    Vr::Multiview::SecondEye(scheduler, pipeline->GetLayout(), push_data, handle, dim_x, dim_y, dim_z); // VR
     DebugState.IncDispatch();
 
     // gow3 diagnostics: GOW3_DIAG_IMAGES=1 writes the images a dispatch read and wrote, after
@@ -1693,6 +1696,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
             Scheduler::RecordFullBarrier(cmdbuf);
         }
     });
+    Vr::Multiview::SecondEye(scheduler, pipeline->GetLayout(), push_data, handle, 0, 0, 0, args, args_offset); // VR
     DebugState.IncDispatch();
 
     ResetBindings(true);
@@ -1915,6 +1919,16 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
+    if (!pipeline->IsCompute()) {
+        // VR (flat2vr): the HUD (Killzone's UI vertex shader) drawn on a centred panel (push data vr_ui.y on, vr_hud the
+        // 3x3; emit_spirv_special.cpp EmitVrUi keeps full-canvas quads such as movies where they are).
+        const auto* vs_stage = pipeline->GetStages()[u32(Shader::SwStage::Vertex)];
+        const auto* ps_stage = pipeline->GetStages()[u32(Shader::SwStage::Fragment)];
+        if (vs_stage) {
+            Vr::UiTransform(vs_stage->pgm_hash, ps_stage ? ps_stage->pgm_hash : 0,
+                            Regs().depth_control.depth_enable != 0, push_data.vr_hud.data(), push_data.vr_ui.data());
+        }
+    }
     if (!HelperEligible(pipeline)) {
         ++helper_serial;
         for (const auto* stage : pipeline->GetStages()) {
@@ -2830,6 +2844,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, const PreparedStage* pr
             }
             image.usage.storage |= is_storage;
             image.usage.texture |= !is_storage;
+            Vr::Multiview::NoteImage(image, is_storage); // VR (multiview)
             if (FrameCapture::Active()) {
                 FrameCapture::Sampled(image.info, is_storage);
             }
@@ -3513,6 +3528,7 @@ RenderState Rasterizer::BeginRenderingFull(const GraphicsPipeline* pipeline) {
     if (state.num_layers == std::numeric_limits<u16>::max()) {
         state.num_layers = 1;
     }
+    state.view_mask = Vr::Multiview::PassViewMask(texture_cache, cb_descs, state.num_color_attachments, db_desc); // VR
 
     if (reduced) {
         // Half-resolution passes keep the scene's factor (proxy / native = scene / 1920).

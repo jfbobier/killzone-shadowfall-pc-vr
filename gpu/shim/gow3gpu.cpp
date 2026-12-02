@@ -14,6 +14,8 @@
 #include <condition_variable>
 #include <boost/asio/io_context.hpp>
 #include "common/polyfill_thread.h"
+#include <cstdlib>
+#include "video_core/renderer_vulkan/vr/kz_vr.h" // VR
 #include "video_core/renderdoc.h"
 #include <cstring>
 #include <mutex>
@@ -387,6 +389,7 @@ extern "C" void gow3gpu_quick_menu_open(void) {
 
 extern "C" void gow3gpu_fov_register(float* cell) {
     Gow3Overlay::SetFovCell(cell);
+    Vulkan::Vr::SetFovCell(cell); // VR: the FOV lock (vr/kz_vr.h)
 }
 
 extern "C" void gow3gpu_lod_register(float* cell) {
@@ -395,7 +398,10 @@ extern "C" void gow3gpu_lod_register(float* cell) {
 
 extern "C" unsigned gow3gpu_post_effects_off(void) {
     const auto& s = Gow3Settings::Get();
-    return (s.startup_motion_blur ? 0u : 1u) | (s.startup_depth_of_field ? 0u : 2u) |
+    // VR (KZSF_VR=1): motion blur and depth of field always off (they follow the camera, which the head now moves).
+    const char* vr = std::getenv("KZSF_VR");
+    const unsigned vr_off = vr && vr[0] == '1' ? 1u | 2u : 0u;
+    return vr_off | (s.startup_motion_blur ? 0u : 1u) | (s.startup_depth_of_field ? 0u : 2u) |
            (s.startup_bloom ? 0u : 4u) | (s.startup_film_grain ? 0u : 8u);
 }
 

@@ -70,6 +70,10 @@ void gow3gpu_camera_shake_register(int *cell);
 /* The scene size cell of the upscaler quality modes (src/scene_res_hook.h Gow3SceneSize: requested
  * width, height, then the applied ones); the menu writes the requested pair to switch live. */
 void gow3gpu_scene_size_register(uint32_t *cell);
+/* VR (KZSF_VR=1, renderer_vulkan/vr/kz_vr.cpp): the player view's final camera (4x4 rows: right, forward, up,
+ * position; world up +Z), turned and moved by the head before the game derives its view matrices from it. recenter:
+ * the game's camera direction becomes the head's. Returns 1 when it changed the matrix. */
+int gow3gpu_vr_camera(float *matrix, int recenter);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned gow3gpu_symbol_count(void);
 #ifdef __cplusplus

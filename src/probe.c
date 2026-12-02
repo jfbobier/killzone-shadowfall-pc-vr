@@ -937,6 +937,8 @@ static ABI void free_camera_visit(uintptr_t view, uintptr_t refresh) {
         }
     }
     runtime_pad_free_camera(free_camera.active);
+    /* VR: the head turns the camera the game is about to use (F10 recentres when the free camera is off). */
+    gow3gpu_vr_camera(pose, !free_camera.active && (keys & 2));
     ((ABI void (*)(uintptr_t))refresh)(view);
 }
 #endif
@@ -972,9 +974,22 @@ static void install_free_camera(Segment *segments, uint64_t count, uint64_t size
 static void install_ultrawide(Segment *segments, uint64_t count, uint64_t size) {
     const char *res = getenv("GOW3_OUTPUT_RES");
     unsigned width = 0, height = 0;
-    if (!res || !*res || sscanf(res, "%ux%u", &width, &height) != 2 || !width || !height) return;
-    const float k = ((float)width / (float)height) / (16.0f / 9.0f);
-    if (k <= 1.01f) return;
+    float k = 0;
+    const char *vr = getenv("KZSF_VR");
+    if (vr && vr[0] == '1') {
+        /* VR: the view's frustum at the headset's per-eye shape (KZSF_VR_ASPECT, width / height of the field of view,
+         * default 1; 0 keeps 16:9), drawn into the same 16:9 image: the headset layer gives each eye its own field of
+         * view, so the pixels need not be square. A 16:9 frustum as tall as the headset's view is ~145 degrees wide. */
+        const char *a = getenv("KZSF_VR_ASPECT");
+        const float aspect = a && *a ? (float)atof(a) : 1.0f;
+        if (aspect < 0.3f || aspect > 4.0f) return;
+        k = aspect / (16.0f / 9.0f);
+        width = 1920; height = 1080;
+    } else {
+        if (!res || !*res || sscanf(res, "%ux%u", &width, &height) != 2 || !width || !height) return;
+        k = ((float)width / (float)height) / (16.0f / 9.0f);
+        if (k <= 1.01f) return;
+    }
     const uint64_t at = gow3_signature_find(image, size, &gow3_ultrawide_frustum_site);
     if (at == UINT64_MAX || !mapped(segments, count, at, GOW3_ULTRAWIDE_HOOK_LENGTH)) {
         printf("Ultrawide: unavailable (camera frustum code not found in this eboot.bin)\n");
@@ -1450,6 +1465,31 @@ int main(int argc, char **argv) {
     mallopt(M_MMAP_THRESHOLD,32*1024*1024);
 #endif
     if (argc == 2 && !strcmp(argv[1], "--vulkan-only")) return vulkan_smoke();
+    {
+        /* VR (KZSF_VR=1, renderer_vulkan/vr/kz_vr.cpp): no temporal upscaler, jitter, frame generation or reduced
+         * scene, whatever the launcher chose: they accumulate frames over time, and in VR consecutive frames come from
+         * other head poses (and other eyes with alternate-eye stereo). The classic resolution patch (native render)
+         * stays. Set before anything reads them; the settings file's values give way to these variables. */
+        const char *vr = getenv("KZSF_VR");
+        if (vr && vr[0] == '1') {
+            const char *up = getenv("GOW3_UPSCALER"), *fg = getenv("GOW3_FRAME_GEN"), *rr = getenv("GOW3_RENDER_RES");
+            printf("VR: upscaler %s, frame generation %s, scene size %s from the launcher -> off, native\n",
+                   up ? up : "-", fg ? fg : "-", rr && *rr ? rr : "-");
+            static const char *const vr_env[] = {"GOW3_UPSCALER=none", "GOW3_FRAME_GEN=off", "GOW3_JITTER=0",
+                                                 "GOW3_UPSCALE_QUALITY=native", "GOW3_OUTPUT_RES=1920x1080",
+                                                 "GOW3_NATIVE_AA=", "GOW3_RENDER_RES=", "GOW3_SCENE_NATIVE="};
+            for (size_t i = 0; i < sizeof vr_env / sizeof *vr_env; ++i) {
+#ifdef _WIN32
+                _putenv(vr_env[i]);
+#else
+                char name[64];
+                const char *eq = strchr(vr_env[i], '=');
+                snprintf(name, sizeof name, "%.*s", (int)(eq - vr_env[i]), vr_env[i]);
+                if (eq[1]) setenv(name, eq + 1, 1); else unsetenv(name);
+#endif
+            }
+        }
+    }
     char missing[128];
     if (argc == 2 && !strcmp(argv[1], "--cpu-features")) {
         if (!cpu_supported(missing, sizeof missing)) return 20;

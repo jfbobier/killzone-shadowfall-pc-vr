@@ -1807,7 +1807,12 @@ void Render(vk::CommandBuffer cmdbuf, vk::ImageView view, vk::Extent2D extent) {
         ApplyFov();
     }
     if (int* cell = shake_cell.load()) {
-        *cell = Gow3Settings::Get().camera_shake.load() ? 1 : 0;
+        // VR (KZSF_VR=1): no camera shake.
+        static const bool vr = [] {
+            const char* e = std::getenv("KZSF_VR");
+            return e && e[0] == '1';
+        }();
+        *cell = Gow3Settings::Get().camera_shake.load() && !vr ? 1 : 0;
     }
     if (float* cell = lod_cell.load()) {
         *cell = LodScale();

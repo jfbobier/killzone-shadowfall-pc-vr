@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/vr/vr_multiview.h" // VR (multiview)
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -104,7 +105,7 @@ void DataBase::Open() {
         mz_zip_zero_struct(&zip_ar);
 
         cache_path = GetUserPath(PathType::CacheDir) /
-                     std::filesystem::path{game_info.GameSerial()}.replace_extension(".zip");
+                     std::filesystem::path{std::string(game_info.GameSerial()) + Vulkan::Vr::Multiview::CacheSuffix()}.replace_extension(".zip"); // VR: "_mv1" for multiview
 
         if (!mz_zip_reader_init_file(&zip_ar, cache_path.string().c_str(),
                                      MZ_ZIP_FLAG_READ_ALLOW_WRITING) ||
@@ -115,7 +116,7 @@ void DataBase::Open() {
             mz_zip_writer_init_file(&zip_ar, cache_path.string().c_str(), 0);
         }
     } else {
-        cache_path = GetUserPath(PathType::CacheDir) / game_info.GameSerial();
+        cache_path = GetUserPath(PathType::CacheDir) / (std::string(game_info.GameSerial()) + Vulkan::Vr::Multiview::CacheSuffix()); // VR
         if (!std::filesystem::exists(cache_path)) {
             std::filesystem::create_directories(cache_path);
         }

@@ -1,3 +1,4 @@
+#include "video_core/renderer_vulkan/vr/vr_multiview.h" // VR (multiview)
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
@@ -440,6 +441,7 @@ GraphicsPipeline::GraphicsPipeline(
                vk::to_string(pipeline_result));
     pipeline = std::move(pipe);
     SetObjectName(device, *pipeline, "Graphics Pipeline {}", debug_str);
+    Vr::Multiview::OnPipelineCreated(device, pipeline_cache, pipeline_info, pipeline_rendering_ci, *pipeline); // VR
     RecordWaveSizes();
 
     if (needs_square_pass) {

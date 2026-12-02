@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #include "video_core/renderer_vulkan/vk_camera_motion.h"
+#include "video_core/renderer_vulkan/vr/kz_vr.h" // VR
 
 #include <cmath>
 #include <cstdio>
@@ -57,6 +58,7 @@ CameraMotion::CameraMotion(const Instance& instance_, Scheduler& scheduler_,
     // The upscaler can be switched on from the menu at any time: the camera is always tracked
     // unless GOW3_UPSCALER=none.
     for_upscaler = !(upscaler && std::strcmp(upscaler, "none") == 0);
+    for_vr = Vr::Active();
     const auto device = instance.GetDevice();
     if (for_upscaler) {
         const std::array<vk::DescriptorSetLayoutBinding, 3> motion_bindings = {{
@@ -350,6 +352,8 @@ void CameraMotion::OnGBufferVelocity(VideoCore::ImageId color) {
 }
 
 void CameraMotion::OnDisplayPass(VideoCore::ImageId frame) {
+    // VR: the frame's world camera (none for menus, movies, loading) finds the head pose it was rendered with.
+    Vr::NoteFrameCamera(frame_has_camera && current.valid ? current.inv_view.data() : nullptr, current.proj.data());
     if (debug_overlay && frame && depth_id && current.valid && previous.valid) {
         Overlay(frame);
     }

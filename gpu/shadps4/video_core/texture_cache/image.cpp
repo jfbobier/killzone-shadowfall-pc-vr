@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/renderer_vulkan/vr/vr_multiview.h" // VR (multiview)
 #include "gow3_toggles.h"
 #include <algorithm>
 #include <atomic>
@@ -264,7 +265,7 @@ Image::Image(const Vulkan::Instance& instance, Vulkan::Runtime& runtime_,
             .depth = info.size.depth,
         },
         .mipLevels = static_cast<u32>(info.resources.levels),
-        .arrayLayers = static_cast<u32>(info.resources.layers),
+        .arrayLayers = Vulkan::Vr::Multiview::BackingLayers(info, static_cast<u32>(info.resources.layers)), // VR
         .samples = LiverpoolToVK::NumSamples(info.num_samples, supported_samples),
         .tiling = tiling,
         .usage = usage_flags,
@@ -364,7 +365,7 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
                             .baseMipLevel = mip,
                             .levelCount = 1,
                             .baseArrayLayer = layer,
-                            .layerCount = 1,
+                            .layerCount = Vulkan::Vr::Multiview::Stereo(*this) ? 2u : 1u, // VR: both eyes
                         },
                     });
                     state.layout = dst_layout;

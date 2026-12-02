@@ -17,6 +17,8 @@
 #include "gow3_graphics.h"
 #include "video_core/renderer_vulkan/vk_temporal_upscaler.h"
 #include "video_core/renderer_vulkan/vk_presenter.h"
+#include "video_core/renderer_vulkan/vr/kz_vr.h" // VR
+#include "video_core/renderer_vulkan/vr/vr_multiview.h" // VR (multiview)
 #include "video_core/renderer_vulkan/vk_warmup_inbox.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
 #include "video_core/texture_cache/image.h"
@@ -772,6 +774,7 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
 
     vk::ImageView image_view{};
     vk::Extent2D image_size{};
+    bool vr_captured = false; // VR (multiview): the display buffer went to the headset
     if (upscaled) {
         const auto device = instance.GetDevice();
         image_view = Check(device.createImageView({
@@ -797,6 +800,16 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         cmdbuf.pipelineBarrier2({.imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &to_read});
     } else {
         auto& image = texture_cache.GetImage(image_id);
+        if (Vr::WantsDisplayBuffer() && !frame->is_hdr) {
+            // VR (multiview): the guest's display buffer holds both eyes (layer 1 = the right eye): copied raw (its real
+            // byte order is the view format's, A8R8G8B8 for Killzone, not its own format's).
+            runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal, vk::PipelineStageFlagBits2::eTransfer,
+                            vk::AccessFlagBits2::eTransferRead);
+            runtime.FlushBarriers();
+            Vr::RecordFrame(cmdbuf, image.GetImage(), vk::ImageLayout::eTransferSrcOptimal, image.info.size.width,
+                            image.info.size.height, false, true, Vr::Multiview::Stereo(image) ? 2u : 1u);
+            vr_captured = true;
+        }
         if (frame_dump) {
             runtime.Transit(&image, vk::ImageLayout::eTransferSrcOptimal,
                             vk::PipelineStageFlagBits2::eTransfer, vk::AccessFlagBits2::eTransferRead);
@@ -914,11 +927,17 @@ Frame* Presenter::PrepareFrame(const Libraries::VideoOut::BufferAttributeGroup& 
         ++frame_dump_index;
     }
 
+    // VR: the finished frame into the headset's ring (published after the flush below).
+    if (!frame->is_hdr && !vr_captured) {
+        Vr::RecordFrame(cmdbuf, frame->image, vk::ImageLayout::eGeneral, frame->width, frame->height, false);
+    }
+
     // Flush frame creation commands.
     frame->ready_semaphore = draw_scheduler.GetWorkSemaphore()->Handle();
     frame->ready_tick = draw_scheduler.CurrentTick();
     SubmitInfo info{};
     draw_scheduler.Flush(info);
+    Vr::SubmitFrame(VkSemaphore(frame->ready_semaphore), frame->ready_tick); // VR: published
 
     // gow3: the GPU command thread runs at most GOW3_FRAMES_AHEAD (default 1) guest frames
     // ahead of the GPU: it waits here for the frame that many flips back. When the GPU is the

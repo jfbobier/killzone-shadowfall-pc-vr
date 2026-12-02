@@ -20,6 +20,8 @@
 #include "video_core/renderer_vulkan/vk_dlss.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#include "video_core/renderer_vulkan/vr/kz_vr.h" // VR
+#include "video_core/renderer_vulkan/vr/vr_multiview.h" // VR (multiview)
 
 #include <vk_mem_alloc.h>
 
@@ -547,16 +549,18 @@ bool Instance::CreateDevice() {
         sparse_queue_family_index = static_cast<u32>(sparse_family - family_properties.begin());
     }
 
-    static constexpr std::array queue_priorities = {1.0f};
+    static constexpr std::array queue_priorities = {1.0f, 1.0f}; // VR: + the headset's own queue
     const vk::DeviceQueueCreateInfo queue_info = {
         .queueFamilyIndex = queue_family_index,
-        .queueCount = static_cast<u32>(queue_priorities.size()),
+        .queueCount = Vr::QueueCount(physical_device, queue_family_index, 1), // VR: 2 when the headset gets its own
         .pQueuePriorities = queue_priorities.data(),
     };
     std::array queue_infos = {queue_info, queue_info};
     queue_infos[1].queueFamilyIndex = sparse_queue_family_index;
+    queue_infos[1].queueCount = 1;
 
     const auto vk11_features = feature_chain.get<vk::PhysicalDeviceVulkan11Features>();
+    Vr::Multiview::OnDevice(vk11_features.multiview != 0); // VR (multiview)
     vk12_features = feature_chain.get<vk::PhysicalDeviceVulkan12Features>();
     vk13_features = feature_chain.get<vk::PhysicalDeviceVulkan13Features>();
     // gow3: DLSS (optional bridge DLL) needs its own device extensions on NVIDIA GPUs.
@@ -569,6 +573,14 @@ bool Instance::CreateDevice() {
                 enabled_extensions.size() < enabled_extensions.capacity()) {
                 enabled_extensions.push_back(name);
             }
+        }
+    }
+    // VR: the OpenXR runtime's device extensions (KZSF_VR=1 only).
+    for (const char* name : Vr::DeviceExtensions(*instance, physical_device)) {
+        if (std::none_of(enabled_extensions.begin(), enabled_extensions.end(),
+                         [&](const char* e) { return std::string_view{e} == name; }) &&
+            enabled_extensions.size() < enabled_extensions.capacity()) {
+            enabled_extensions.push_back(name);
         }
     }
     vk::StructureChain device_chain = {
@@ -614,6 +626,7 @@ bool Instance::CreateDevice() {
         },
         vk::PhysicalDeviceVulkan11Features{
             .storageBuffer16BitAccess = vk11_features.storageBuffer16BitAccess,
+            .multiview = vk11_features.multiview && Vr::Multiview::Requested(), // VR: stereo (vr_multiview.h)
             .shaderDrawParameters = vk11_features.shaderDrawParameters,
         },
         vk::PhysicalDeviceVulkan12Features{
@@ -827,6 +840,7 @@ bool Instance::CreateDevice() {
     graphics_queue = device->getQueue(queue_family_index, 0);
     sparse_queue = device->getQueue(sparse_queue_family_index, 0);
     present_queue = device->getQueue(queue_family_index, 0);
+    Vr::OnDeviceCreated(*instance, physical_device, *device, queue_family_index); // VR: the OpenXR session
 
     if (calibrated_timestamps) {
         const auto [time_domains_result, time_domains] =
