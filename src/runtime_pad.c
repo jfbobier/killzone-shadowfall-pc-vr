@@ -269,7 +269,14 @@ static float mouse_direct_axis(const char *name) {
     const char *v=getenv(name);
     return v && *v ? (float)atof(v) : 1.0f;
 }
+static void mouse_look_adjust(float *x, float *y);
 ABI void gow3_mouse_look_adjust(float *x, float *y) {
+    mouse_look_adjust(x,y);
+    /* VR head aim (renderer_vulkan/vr/kz_vr.cpp): the player's look follows the head; the stick and mouse turn the
+     * base direction instead (read here, replaced by the head loop's command). */
+    gow3gpu_vr_look(x,y);
+}
+static void mouse_look_adjust(float *x, float *y) {
     /* GOW3_MOUSE_DIRECT_X/_Y scale (and flip, if negative) each axis; 1 by default. The routine's
      * y grows upwards (the stick's byte grows downwards), hence the minus. */
     static float sign_x, sign_y;
@@ -285,7 +292,13 @@ ABI void gow3_mouse_look_adjust(float *x, float *y) {
  * turns and the accelerations (+0x10, +0x20) ramp a stick up to them: a mouse flick hits both.
  * For 0.3 s after the mouse last moved, speeds are raised by the "fast turns" setting (6x) and
  * accelerations by that times GOW3_MOUSE_DIRECT_ACCEL (50x); a gamepad keeps the game's own. */
+static void mouse_look_limits(float *limits);
 ABI void gow3_mouse_look_limits(float *limits) {
+    /* VR head aim: the turn speeds (read for its loop) and, while it steers, raised speeds and accelerations. */
+    if (gow3gpu_vr_look_limits(limits)) return;
+    mouse_look_limits(limits);
+}
+static void mouse_look_limits(float *limits) {
     static float accel;
     if (!mouse_direct || now_us()-mouse_moved_us>300000) return;
     if (accel==0.0f) {

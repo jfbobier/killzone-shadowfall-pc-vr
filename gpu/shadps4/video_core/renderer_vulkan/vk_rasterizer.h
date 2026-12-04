@@ -369,6 +369,8 @@ private:
     bool motion_draw = false;
     u64 motion_geometry{};    ///< vertex-stream identity of the current direct draw
     bool gbuffer_draw = false;
+    bool vr_skip_draw = false; ///< VR: this draw uses the first-person view model's camera (vr/kz_vr.h ViewModelCamera)
+    bool vr_scan_draw = false; ///< VR: this draw's constant buffers are scanned for the view model's projection
     std::unique_ptr<TemporalUpscaler> upscaler; // gow3: FSR (docs/upscaler.md)
     std::array<float, 2> draw_jitter{};         ///< viewport offset of the current draw, pixels
     std::array<float, 2> target_scale{1.0f, 1.0f}; ///< pass drawn into the upscaler's output-size images

@@ -73,7 +73,16 @@ void gow3gpu_scene_size_register(uint32_t *cell);
 /* VR (KZSF_VR=1, renderer_vulkan/vr/kz_vr.cpp): the player view's final camera (4x4 rows: right, forward, up,
  * position; world up +Z), turned and moved by the head before the game derives its view matrices from it. recenter:
  * the game's camera direction becomes the head's. Returns 1 when it changed the matrix. */
-int gow3gpu_vr_camera(float *matrix, int recenter);
+int gow3gpu_vr_camera(float *matrix, int flags); /* flags: 1 recentre, 2 the free camera is on */
+/* VR: the frustum hook's aspect factor (src/ultrawide_hook.h k, writable): set to the headset's aspect once known. */
+void gow3gpu_vr_aspect_register(float *cell);
+/* VR head aim (KZSF_VR_AIM, default on in VR): the look input after the game's routine and the mouse (x right, y up, about
+ * -1..1): the stick/mouse turn is taken for the base direction and replaced by the command that turns the player toward
+ * where the head looks. No-op when head aim is not steering. */
+void gow3gpu_vr_look(float *x, float *y);
+/* The player's look limits (+0x0c heading speed, +0x10 its acceleration, +0x1c pitch speed, +0x20 its acceleration):
+ * read for the head loop; returns 1 when head aim steers (speeds and accelerations raised, the mouse boost skipped). */
+int gow3gpu_vr_look_limits(float *limits);
 /* Number of symbols registered by the vendored libraries (diagnostics). */
 unsigned gow3gpu_symbol_count(void);
 #ifdef __cplusplus

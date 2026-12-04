@@ -33,9 +33,30 @@ void OnDeviceCreated(VkInstance instance, VkPhysicalDevice physical_device, VkDe
 /// world as 3x4 rows, columns right, up, forward, position; projection x and y scales), or null when the frame had none.
 void NoteFrameCamera(const float* inv_view, const float* proj);
 
+/// A draw's 640-byte view constants (Killzone's G-buffer layout, vk_camera_motion.h): true when they are the first-person
+/// view model's camera (the gun and hands: a near plane of ~0.02 against the world's ~0.4) and VR hides it
+/// (KZSF_VR_HIDE_GUN, default on).
+bool ViewModelCamera(const float* view);
+/// Another constant buffer of a draw (`bytes` long): true when it holds the hidden view model's projection (the gun's
+/// emissive and forward passes, which have no 640-byte camera block).
+bool ViewModelBuffer(const float* data, u32 bytes);
+/// Pixel shaders of the view model's parts that carry no camera block (its emissive lights): hidden with it
+/// (KZSF_VR_GUN_PS adds hashes).
+bool HiddenShader(u64 ps_hash);
+
+/// Development (KZSF_VR_DEV=1). Pass log: creating C:\temp\f2v\passlog.flag (KZSF_VR_DEV_DIR) writes the next frame's draws
+/// to passlog.txt there. Skip list: skip.txt there ("vs <hex>" / "ps <hex>" lines, re-read every second).
+bool DevActive();
+void PassLogDraw(u64 vs, u64 ps, u32 width, u32 height, u32 format, u32 targets, bool depth, bool hidden);
+bool SkipShader(u64 vs, u64 ps);
+/// Development: a constant buffer of the draw being bound (the skip list's "dump n" writes draw n's to cb_<n>.txt).
+void DevBuffer(u32 stage, u32 slot, const float* data, u32 bytes);
+
 /// The FOV hook's float (src/mouse_hook.h: pi/180 times the FOV scale): the FOV lock steers it so the rendered vertical
 /// field of view matches the headset's (KZSF_VR_FOV_LOCK=0: left to the game's setting; KZSF_VR_FOV=<degrees>: that one).
 void SetFovCell(float* cell);
+/// The frustum hook's aspect factor (src/probe.c install_ultrawide in VR): the headset's aspect / (16/9) once known.
+void SetAspectCell(float* cell);
 
 /// Presenter, PrepareFrame, after the post pass wrote `frame` (`layout`), before the flush: copies it into the next image of
 /// the headset's ring. SubmitFrame, after the flush: publishes it (the GPU work's timeline tick).

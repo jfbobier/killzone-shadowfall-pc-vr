@@ -1250,11 +1250,35 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, const PreparedDraw
     // gow3: vertex and index buffers are resolved while the helper binds textures (their
     // commands are recorded after BeginRendering, as before).
     draw_inputs = {pipeline, draw_prepared, index_offset, is_indexed, true, false};
+    vr_skip_draw = false;
     const bool bound = BindResources(pipeline);
     bind_prepared = nullptr; // indirect draws and dispatches bind without prepared sharps
     const bool inputs_resolved = draw_inputs.resolved;
     draw_inputs.pending = false;
     if (!bound) {
+        return;
+    }
+    {
+        // VR development (KZSF_VR_DEV=1): the pass log of one frame and the shader skip list (vr/kz_vr.h).
+        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        const u64 ps_hash = pipeline->GetStages()[u32(Shader::SwStage::Fragment)]
+                                ? pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash : 0;
+        if (Vr::DevActive()) {
+            u32 w = 0, h = 0, fmt = 0;
+            if (cb_descs[0].first) {
+                const auto& info = texture_cache.GetImage(cb_descs[0].first).info;
+                w = info.size.width;
+                h = info.size.height;
+                fmt = u32(info.pixel_format);
+            }
+            Vr::PassLogDraw(vs_hash, ps_hash, w, h, fmt, u32(std::popcount(pipeline->GetGraphicsKey().mrt_mask)),
+                            Regs().depth_control.depth_enable != 0, vr_skip_draw);
+            vr_skip_draw |= Vr::SkipShader(vs_hash, ps_hash);
+        }
+        vr_skip_draw |= Vr::HiddenShader(ps_hash); // VR: the view model's emissive parts (no camera block)
+    }
+    if (vr_skip_draw) { // VR (KZSF_VR_HIDE_GUN): a draw with the view model's camera is not drawn
+        ResetBindings(false);
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -1473,7 +1497,31 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                          cb_descs[0].first, db_desc.first,
                          UiComposition::NativeViewport(viewport.xscale * 2, viewport.yscale * 2));
     }
+    vr_skip_draw = false;
     if (!BindResources(pipeline)) {
+        return;
+    }
+    {
+        // VR development (KZSF_VR_DEV=1): indirect draws in the pass log ("I" after the depth flag) and the skip list.
+        const u64 vs_hash = pipeline->GetStage(Shader::SwStage::Vertex).pgm_hash;
+        const u64 ps_hash = pipeline->GetStages()[u32(Shader::SwStage::Fragment)]
+                                ? pipeline->GetStage(Shader::SwStage::Fragment).pgm_hash : 0;
+        if (Vr::DevActive()) {
+            u32 w = 0, h = 0, fmt = 0;
+            if (cb_descs[0].first) {
+                const auto& info = texture_cache.GetImage(cb_descs[0].first).info;
+                w = info.size.width;
+                h = info.size.height;
+                fmt = u32(info.pixel_format);
+            }
+            Vr::PassLogDraw(vs_hash, ps_hash, w, h, fmt, u32(std::popcount(pipeline->GetGraphicsKey().mrt_mask)) | 0x100,
+                            Regs().depth_control.depth_enable != 0, vr_skip_draw);
+            vr_skip_draw |= Vr::SkipShader(vs_hash, ps_hash);
+        }
+        vr_skip_draw |= Vr::HiddenShader(ps_hash);
+    }
+    if (vr_skip_draw) { // VR (KZSF_VR_HIDE_GUN): a draw with the view model's camera is not drawn
+        ResetBindings(false);
         return;
     }
     const auto state = BeginRendering(pipeline);
@@ -1919,6 +1967,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
     // Bind resource buffers and textures.
     Shader::Backend::Bindings binding{};
     push_data = MakeUserData(Regs());
+    // VR: the view model's other passes are depth-tested graphics draws: only those are scanned (Vr::ViewModelBuffer).
+    vr_scan_draw = !pipeline->IsCompute() && Regs().depth_control.depth_enable != 0;
     if (!pipeline->IsCompute()) {
         // VR (flat2vr): the HUD (Killzone's UI vertex shader) drawn on a centred panel (push data vr_ui.y on, vr_hud the
         // 3x3; emit_spirv_special.cpp EmitVrUi keeps full-canvas quads such as movies where they are).
@@ -2421,10 +2471,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
                 if (ring->size == 864 && gbuffer_draw &&
                     memory->IsValidGpuMapping(ring->address, 0)) {
                     camera_motion->OnConstants(reinterpret_cast<const float*>(ring->address));
-                } else if (ring->size == 640 && gbuffer_draw) {
+                } else if (ring->size == 640) {
                     // The ring's own copy: its guest address can be a label only.
-                    camera_motion->OnKillzoneConstants(
-                        reinterpret_cast<const float*>(constant_ring->Data(ring->offset)));
+                    const auto* view = reinterpret_cast<const float*>(constant_ring->Data(ring->offset));
+                    if (gbuffer_draw) {
+                        camera_motion->OnKillzoneConstants(view);
+                    }
+                    vr_skip_draw |= Vr::ViewModelCamera(view); // VR: the first-person gun and hands
+                } else if (!vr_skip_draw && vr_scan_draw) {
+                    vr_skip_draw = Vr::ViewModelBuffer(
+                        reinterpret_cast<const float*>(constant_ring->Data(ring->offset)), u32(ring->size));
+                }
+                if (Vr::DevActive() && ring->size <= 65536) {
+                    Vr::DevBuffer(u32(stage.sw_stage), buffer_index,
+                                  reinterpret_cast<const float*>(constant_ring->Data(ring->offset)), u32(ring->size));
                 }
                 CameraDebug(gbuffer_draw, stage, buffer_index, "ring", ring->size);
                 push_data.AddOffset(binding.buffer, 0);
@@ -2487,10 +2547,20 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, const PreparedStage* pre
             if (vsharp.GetSize() == 864 && gbuffer_draw &&
                 memory->IsValidGpuMapping(vsharp.base_address, 0)) {
                 camera_motion->OnConstants(reinterpret_cast<const float*>(vsharp.base_address));
-            } else if (vsharp.GetSize() == 640 && gbuffer_draw &&
+            } else if (vsharp.GetSize() == 640 && memory->IsValidGpuMapping(vsharp.base_address, 0)) {
+                const auto* view = reinterpret_cast<const float*>(vsharp.base_address);
+                if (gbuffer_draw) {
+                    camera_motion->OnKillzoneConstants(view);
+                }
+                vr_skip_draw |= Vr::ViewModelCamera(view); // VR: the first-person gun and hands
+            } else if (!vr_skip_draw && vr_scan_draw && vsharp.GetSize() >= 64 && vsharp.GetSize() <= 16384 &&
                        memory->IsValidGpuMapping(vsharp.base_address, 0)) {
-                camera_motion->OnKillzoneConstants(
-                    reinterpret_cast<const float*>(vsharp.base_address));
+                vr_skip_draw = Vr::ViewModelBuffer(reinterpret_cast<const float*>(vsharp.base_address),
+                                                   u32(vsharp.GetSize()));
+            }
+            if (Vr::DevActive() && vsharp.GetSize() <= 65536 && memory->IsValidGpuMapping(vsharp.base_address, 0)) {
+                Vr::DevBuffer(u32(stage.sw_stage), buffer_index, reinterpret_cast<const float*>(vsharp.base_address),
+                              u32(vsharp.GetSize()));
             }
             CameraDebug(gbuffer_draw, stage, buffer_index, "sharp", u32(vsharp.GetSize()));
             // Object motion research: the vertex shader buffers of G-buffer draws.

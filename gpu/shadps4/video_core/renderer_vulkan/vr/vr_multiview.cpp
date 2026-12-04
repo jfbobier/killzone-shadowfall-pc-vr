@@ -41,8 +41,8 @@ struct Sizes {
 const Sizes& MainSizes() {
     static const Sizes sizes = [] {
         Sizes out;
-        // Killzone: the game's 1080p, the classic resolution patch's 1440p and 4K (KZSF_VR_RENDER adds another).
-        std::vector<std::pair<u32, u32>> bases{{1920, 1080}, {2560, 1440}, {3840, 2160}};
+        // Killzone: the game's 1080p, the classic resolution patch's 1440p, 1800p and 4K (KZSF_VR_RENDER adds another).
+        std::vector<std::pair<u32, u32>> bases{{1920, 1080}, {2560, 1440}, {3200, 1800}, {3840, 2160}};
         if (const char* e = std::getenv("KZSF_VR_RENDER"); e && *e) {
             unsigned w = 0, h = 0;
             if (std::sscanf(e, "%ux%u", &w, &h) == 2 && w && h) {

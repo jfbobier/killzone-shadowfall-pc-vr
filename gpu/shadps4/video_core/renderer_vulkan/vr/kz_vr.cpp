@@ -91,7 +91,9 @@ float EnvFloat(const char* name, float fallback, float lo, float hi) {
     XR_FN(BeginFrame)                                                                                                  \
     XR_FN(EndFrame)                                                                                                    \
     XR_FN(LocateSpace)                                                                                                 \
-    XR_FN(LocateViews)
+    XR_FN(LocateViews)                                                                                                 \
+    XR_FN(GetInstanceProperties)                                                                                       \
+    XR_FN(EnumerateViewConfigurationViews)
 
 struct Functions {
     PFN_xrGetInstanceProcAddr GetInstanceProcAddr{};
@@ -192,6 +194,37 @@ struct State {
     bool fov_lock = true;     // KZSF_VR_FOV_LOCK=0: the game's own FOV setting
     float fov_target = 0.f;   // KZSF_VR_FOV: vertical degrees to render (0: the headset's)
     std::atomic<float*> fov_cell{nullptr};
+    std::atomic<float*> aspect_cell{nullptr}; // the frustum's aspect factor (KZSF_VR_ASPECT unset: the headset's)
+    std::atomic<float> vm_p00{0.f}, vm_p11{0.f}; // the first-person view model's projection scales (when hidden)
+    std::atomic<float> vm_m22{0.f}, vm_m23{0.f}; // and its depth terms (clip z = m22 z + m23 w): its near plane
+    // Constant-buffer sizes the view model's matrices were found in: always checked; any other buffer is checked on one
+    // call in 16 only (checking every buffer of every draw cost 95 -> 37 FPS on the GPU command thread, RTX 5090 4K).
+    std::array<std::atomic<u32>, 16> vm_sizes{};
+    std::atomic<u32> vm_size_count{0}, vm_scan_calls{0};
+    // Head aim (KZSF_VR_AIM, default on): the view = base direction (turned by the stick / mouse) + the head; the player's
+    // own look is steered toward it through the game's look input, so the game fires where the head looks.
+    bool aim = true;
+    std::atomic<bool> aim_steering{false};
+    std::atomic<float> cmd_x{0.f}, cmd_y{0.f};   // look input the loop wants (replaces the player's)
+    std::atomic<float> user_x{0.f}, user_y{0.f}; // the player's own stick + mouse, as the game's routine gave it
+    std::atomic<std::chrono::steady_clock::rep> user_at{0}, apply_at{0};
+    std::atomic<float> speed_heading{0.f}, speed_pitch{0.f}; // the player's look limits (game units)
+    std::atomic<u64> look_calls{0};
+    struct Aim {
+        bool init = false;
+        float base_yaw = 0.f;       // world heading of the base direction (radians, atan2(fy, fx), +Z up)
+        float a = 0.f, b = 0.f;     // look input to body turn: heading rad/s per unit of x, pitch rad/s per unit of y
+        float prev_yaw = 0.f, prev_pitch = 0.f, prev_cmd_x = 0.f, prev_cmd_y = 0.f;
+        int flips_x = 0, flips_y = 0;
+        float big = 0.f;            // seconds the heading error has stayed large (the game steering its camera)
+        std::chrono::steady_clock::time_point last{};
+        // telemetry
+        int n = 0;
+        double sum_ey = 0, sum_ep = 0;
+        std::chrono::steady_clock::time_point report{};
+    } am;
+    bool aspect_auto = true;
+    float fov_scale = 1.f;    // KZSF_VR_FOV_SCALE: the rendered and shown field of view, times the headset's
     bool scene_seen = false;  // a 3D frame was shown since the start (the first one recentres in ApplyHead)
 
     Chain quad;                      // menus, movies, loading: the floating screen
@@ -484,6 +517,17 @@ void UpdateHead(XrTime time) {
                 if (tx > 0.1f && ty > 0.1f && (g.hs_tan_x.load() != tx || g.hs_tan_y.load() != ty)) {
                     g.hs_tan_x.store(tx);
                     g.hs_tan_y.store(ty);
+                    for (int e = 0; e < 2; ++e) {
+                        const auto& f = views[e].fov;
+                        Log("%s eye field of view: left %.1f right %.1f up %.1f down %.1f degrees", e ? "right" : "left",
+                            f.angleLeft * 57.29578f, f.angleRight * 57.29578f, f.angleUp * 57.29578f,
+                            f.angleDown * 57.29578f);
+                    }
+                    if (float* cell = g.aspect_cell.load(); cell && g.aspect_auto) {
+                        // The rendered frustum's shape = the headset's (widest side per axis): no strip left uncovered.
+                        *cell = (tx / ty) / (16.f / 9.f);
+                        Log("frustum aspect %.3f (the headset's)", tx / ty);
+                    }
                     Log("headset field of view: half tangents x %.3f y %.3f (%.0f x %.0f degrees)", tx, ty,
                         2.f * std::atan(tx) * 57.29578f, 2.f * std::atan(ty) * 57.29578f);
                 }
@@ -1029,10 +1073,19 @@ void FrameLoop() {
 }
 
 // The game thread's camera update: turns the camera (rows right, forward, up, position; +Z up) by the head. False: left alone.
-bool ApplyHead(float* m, bool recenter) {
+float Wrap(float a) {
+    while (a > 3.14159265f) a -= 6.2831853f;
+    while (a < -3.14159265f) a += 6.2831853f;
+    return a;
+}
+
+bool ApplyHead(float* m, int flags) {
+    const bool recenter = (flags & 1) != 0, free_camera = (flags & 2) != 0;
     if (!g.session || !g.head_camera || !g.running || !Finite(m, 16)) {
+        g.aim_steering.store(false);
         return false;
     }
+    bool recentred = false;
     Pose head, ref;
     {
         std::scoped_lock lock{g.head_mutex};
@@ -1046,6 +1099,7 @@ bool ApplyHead(float* m, bool recenter) {
             MakeReference(g.head, g.ref);
             g.ref_set = true;
             g.recenter_pending = false;
+            recentred = true;
             Log("recentre: the game's camera now looks where the head looks");
         }
         head = g.head;
@@ -1069,13 +1123,121 @@ bool ApplyHead(float* m, bool recenter) {
     Mul3(c, hrel, tmp);
     Mul3(tmp, ct, hc);
     const float tc[3] = {t[0], -t[2], t[1]};
+    // Head aim: the base is a level camera at the base heading (turned by the player's stick / mouse), not the game's
+    // camera; the game's camera (the player's look) is steered toward base + head below.
+    const auto now_tp = std::chrono::steady_clock::now();
+    const auto now_rep = now_tp.time_since_epoch().count();
+    const bool look_hooked = g.look_calls.load(std::memory_order_relaxed) > 0;
+    const bool aim_mode = g.aim && !free_camera && look_hooked;
+    float level[3][4]{};
+    float body_yaw = 0.f, body_pitch = 0.f, dt = 0.f;
+    if (aim_mode) {
+        float f[3] = {m[4], m[5], m[6]};
+        const float fl = std::sqrt(Dot3(f, f));
+        for (float& v : f) {
+            v /= fl > 1e-6f ? fl : 1.f;
+        }
+        body_yaw = std::atan2(f[1], f[0]);
+        body_pitch = std::asin(std::clamp(f[2], -1.f, 1.f));
+        dt = g.am.last.time_since_epoch().count() ? std::chrono::duration<float>(now_tp - g.am.last).count() : 0.f;
+        dt = std::clamp(dt, 0.f, 0.1f);
+        g.am.last = now_tp;
+        if (!g.am.init || recentred) {
+            g.am.base_yaw = body_yaw;
+            g.am.init = true;
+            g.am.prev_cmd_x = g.am.prev_cmd_y = 0.f;
+            g.am.big = 0.f;
+            if (g.am.a == 0.f) {
+                // First guess from the player's look limits (a positive x turns right: the heading decreases; a positive
+                // y looks up). Refined below from what the camera does.
+                // Measured 2026-12-04 (RTX 5090, on foot): ~-2.4 rad/s per unit of x, ~+2.2 per unit of y; the look limits
+                // (25.1 there) are not this gain, so they are only logged.
+                const float sh = g.speed_heading.load(), sp = g.speed_pitch.load();
+                g.am.a = -2.4f;
+                g.am.b = 2.2f;
+                Log("head aim on: look gains heading %.2f pitch %.2f rad/s per unit (limits %.3f %.3f)", g.am.a, g.am.b, sh,
+                    sp);
+            }
+        } else if (dt > 0.f) {
+            // The player's own turn (stick + mouse, fresh this frame) turns the base, as fast as the game would turn.
+            const bool fresh = now_rep - g.user_at.load() < std::chrono::steady_clock::duration(std::chrono::milliseconds(100)).count();
+            const float ux = fresh ? g.user_x.load() : 0.f;
+            g.am.base_yaw = Wrap(g.am.base_yaw + g.am.a * ux * dt);
+            // Gain estimate from frames where only the loop turned the player.
+            const float dyaw = Wrap(body_yaw - g.am.prev_yaw), dpitch = body_pitch - g.am.prev_pitch;
+            if (std::abs(ux) < 0.05f && std::abs(g.am.prev_cmd_x) > 0.15f) {
+                const float meas = dyaw / dt / g.am.prev_cmd_x;
+                // Measured 2026-12-04: a positive x lowers the heading, a positive y raises the pitch (the signs are
+                // fixed; flipping them on noisy frames made the loop push the wrong way): only the magnitude adapts.
+                if (meas * g.am.a > 0.f && std::abs(meas) > 0.25f * std::abs(g.am.a) && std::abs(meas) < 4.f * std::abs(g.am.a)) {
+                    g.am.a = 0.9f * g.am.a + 0.1f * meas;
+                }
+            }
+            if (std::abs(g.am.prev_cmd_y) > 0.15f) {
+                const float meas = dpitch / dt / g.am.prev_cmd_y;
+                if (meas * g.am.b > 0.f && std::abs(meas) > 0.25f * std::abs(g.am.b) && std::abs(meas) < 4.f * std::abs(g.am.b)) {
+                    g.am.b = 0.9f * g.am.b + 0.1f * meas;
+                }
+            }
+        }
+        const float ch = std::cos(g.am.base_yaw), sh = std::sin(g.am.base_yaw);
+        const float base[3][4] = {{sh, -ch, 0.f, 0.f}, {ch, sh, 0.f, 0.f}, {0.f, 0.f, 1.f, 0.f}};
+        std::memcpy(level, base, sizeof(level));
+    }
     // New axes: row i = sum_j hc[j][i] * old row j (the head's rotation applied in the camera's own frame).
-    const float* rows[3] = {m, m + 4, m + 8};
+    const float* rows[3] = {aim_mode ? level[0] : m, aim_mode ? level[1] : m + 4, aim_mode ? level[2] : m + 8};
     float out[3][3];
     for (int i = 0; i < 3; ++i) {
         for (int k = 0; k < 3; ++k) {
             out[i][k] = hc[0 * 3 + i] * rows[0][k] + hc[1 * 3 + i] * rows[1][k] + hc[2 * 3 + i] * rows[2][k];
         }
+    }
+    if (aim_mode) {
+        // Steer the player's look toward the view's forward: heading and pitch errors -> look input (half the error per
+        // frame at the estimated gains; the game applies it over its next frame).
+        const float yaw_t = std::atan2(out[1][1], out[1][0]);
+        const float pitch_t = std::clamp(std::asin(std::clamp(out[1][2], -1.f, 1.f)), -1.3f, 1.3f);
+        const float ey = Wrap(yaw_t - body_yaw), ep = pitch_t - body_pitch;
+        float cx = 0.f, cy = 0.f;
+        if (dt > 1e-4f) {
+            cx = std::clamp(0.5f * ey / (g.am.a * dt), -3.f, 3.f);
+            cy = std::clamp(0.5f * ep / (g.am.b * dt), -3.f, 3.f);
+        }
+        // The game steering its own camera (scripted moments, mounted guns): a large error that stays for a second
+        // re-anchors the base where the player looks instead of fighting it.
+        g.am.big = std::abs(ey) > 0.6f ? g.am.big + dt : 0.f;
+        if (g.am.big > 1.f) {
+            g.am.base_yaw = Wrap(g.am.base_yaw - ey);
+            g.am.big = 0.f;
+            cx = cy = 0.f;
+            Log("head aim: the player did not follow (heading error %.0f deg for 1 s): base re-anchored", ey * 57.29578f);
+        }
+        if (!std::isfinite(cx) || !std::isfinite(cy)) {
+            cx = cy = 0.f;
+        }
+        g.cmd_x.store(cx);
+        g.cmd_y.store(cy);
+        g.am.prev_cmd_x = cx;
+        g.am.prev_cmd_y = cy;
+        g.am.prev_yaw = body_yaw;
+        g.am.prev_pitch = body_pitch;
+        g.apply_at.store(now_rep);
+        g.aim_steering.store(true);
+        ++g.am.n;
+        g.am.sum_ey += std::abs(ey);
+        g.am.sum_ep += std::abs(ep);
+        if (now_tp - g.am.report >= std::chrono::seconds(2)) {
+            if (Verbose() && g.am.n) {
+                Log("head aim: mean error heading %.2f pitch %.2f deg, gains %.2f %.2f, command %.2f %.2f, look calls %llu",
+                    g.am.sum_ey / g.am.n * 57.29578, g.am.sum_ep / g.am.n * 57.29578, g.am.a, g.am.b, cx, cy,
+                    (unsigned long long)g.look_calls.load());
+            }
+            g.am.report = now_tp;
+            g.am.n = 0;
+            g.am.sum_ey = g.am.sum_ep = 0;
+        }
+    } else {
+        g.aim_steering.store(false);
     }
     float pos[3] = {m[12], m[13], m[14]};
     if (g.position) {
@@ -1206,6 +1368,21 @@ void OnDeviceCreated(VkInstance instance, VkPhysicalDevice physical_device, VkDe
     space.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
     Check(g.xr.CreateReferenceSpace(g.session, &space, &g.view_space), "xrCreateReferenceSpace (view)");
     PickFormat();
+    {
+        XrInstanceProperties props{XR_TYPE_INSTANCE_PROPERTIES};
+        if (g.xr.GetInstanceProperties && XR_SUCCEEDED(g.xr.GetInstanceProperties(g.instance, &props))) {
+            Log("runtime %s %u.%u.%u", props.runtimeName, unsigned(XR_VERSION_MAJOR(props.runtimeVersion)),
+                unsigned(XR_VERSION_MINOR(props.runtimeVersion)), unsigned(XR_VERSION_PATCH(props.runtimeVersion)));
+        }
+        u32 count = 0;
+        XrViewConfigurationView views[2] = {{XR_TYPE_VIEW_CONFIGURATION_VIEW}, {XR_TYPE_VIEW_CONFIGURATION_VIEW}};
+        if (g.xr.EnumerateViewConfigurationViews &&
+            XR_SUCCEEDED(g.xr.EnumerateViewConfigurationViews(g.instance, g.system, XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                                2, &count, views)) && count == 2) {
+            Log("recommended eye image %ux%u (max %ux%u)", views[0].recommendedImageRectWidth,
+                views[0].recommendedImageRectHeight, views[0].maxImageRectWidth, views[0].maxImageRectHeight);
+        }
+    }
     if (const char* e = std::getenv("KZSF_VR_HEAD")) {
         g.head_camera = e[0] != '0';
     }
@@ -1238,6 +1415,11 @@ void OnDeviceCreated(VkInstance instance, VkPhysicalDevice physical_device, VkDe
         g.fov_lock = e[0] != '0';
     }
     g.fov_target = EnvFloat("KZSF_VR_FOV", 0.f, 0.f, 150.f);
+    g.fov_scale = EnvFloat("KZSF_VR_FOV_SCALE", 1.f, 0.5f, 2.f);
+    if (const char* e = std::getenv("KZSF_VR_AIM")) {
+        g.aim = e[0] != '0';
+    }
+    g.aspect_auto = !(std::getenv("KZSF_VR_ASPECT") && std::getenv("KZSF_VR_ASPECT")[0]);
     g.world_scale = EnvFloat("KZSF_VR_SCALE", 1.f, 0.01f, 100.f);
     g.zoom = EnvFloat("KZSF_VR_ZOOM", 1.f, 0.5f, 4.f);
     Log("session created (head camera %s, stereo %s, head position %s, eye distance %.3f m, %.2f game units per metre, "
@@ -1272,11 +1454,14 @@ void OnDeviceCreated(VkInstance instance, VkPhysicalDevice physical_device, VkDe
     }}.detach();
 }
 
+void DevFrame(); // below: the pass log
+
 void NoteFrameCamera(const float* iv, const float* proj) {
     if (!g.session) {
         return;
     }
     g.ui_phase.store(false, std::memory_order_relaxed); // the display pass starts the next frame
+    DevFrame();
     if (!iv || !proj || !Finite(iv, 12) || proj[0] <= 0.f || proj[1] <= 0.f) {
         g.frames_no_camera.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1332,7 +1517,8 @@ void NoteFrameCamera(const float* iv, const float* proj) {
     // FOV lock: the rendered vertical angle is linear in the FOV hook's float, so it is scaled by target / current. The
     // camera update that uses it is a frame ahead of this one: a partial step each frame, no overshoot.
     if (float* cell = g.fov_cell.load(); cell && g.fov_lock) {
-        const float target = g.fov_target > 0.f ? g.fov_target * 0.017453292f * 0.5f : std::atan(g.hs_tan_y.load());
+        const float target = g.fov_target > 0.f ? g.fov_target * 0.017453292f * 0.5f
+                                                : std::atan(g.hs_tan_y.load() * g.fov_scale);
         const float current = std::atan(1.f / proj[1]);
         if (target > 0.1f && current > 0.05f) {
             const float c = *cell;
@@ -1494,8 +1680,276 @@ bool UiTransform(u64 vs_hash, u64 ps_hash, bool depth_test, float* rows, float* 
     return true;
 }
 
+bool ViewModelCamera(const float* d) {
+    static const bool hide = [] {
+        const char* vr = std::getenv("KZSF_VR");
+        const char* e = std::getenv("KZSF_VR_HIDE_GUN");
+        return vr && vr[0] == '1' && !(e && e[0] == '0');
+    }();
+    if (!hide || !g.session) {
+        return false;
+    }
+    // The camera block's signature (as CameraMotion::OnKillzoneConstants): affine view matrices, a perspective projection
+    // (w = -z). Column-major projection at 16: clip z = m22 * vz + m23 (m22 at 26, m23 at 30), near = m23 / m22.
+    const auto close_to = [](float v, float e) { return std::abs(v - e) < 1e-4f; };
+    if (!close_to(d[15], 1.f) || !close_to(d[47], 1.f) || !close_to(d[27], -1.f) || !close_to(d[31], 0.f) ||
+        d[16] <= 0.f || d[21] <= 0.f || std::abs(d[26]) < 1e-6f) {
+        return false;
+    }
+    const float near_plane = std::abs(d[30] / d[26]);
+    const bool view_model = std::isfinite(near_plane) && near_plane > 1e-5f && near_plane < 0.15f;
+    if (view_model) {
+        g.vm_p00.store(d[16], std::memory_order_relaxed); // its projection: the gun's other passes carry it too
+        g.vm_p11.store(d[21], std::memory_order_relaxed);
+        g.vm_m22.store(d[26], std::memory_order_relaxed);
+        g.vm_m23.store(d[30], std::memory_order_relaxed);
+    }
+    static std::atomic<int> logged{0};
+    if (logged.load(std::memory_order_relaxed) < 4) {
+        static std::mutex m;
+        static std::vector<int> seen; // near planes seen (in 1/1000), logged once each
+        std::scoped_lock lock{m};
+        const int key = int(near_plane * 1000.f + 0.5f);
+        if (std::find(seen.begin(), seen.end(), key) == seen.end() && seen.size() < 8) {
+            seen.push_back(key);
+            logged.fetch_add(1);
+            Log("camera near plane %.4f: %s", near_plane, view_model ? "first-person view model, hidden" : "drawn");
+        }
+    }
+    return view_model;
+}
+
+namespace {
+std::string DevPath(const char* name) {
+    static const std::string dir = [] {
+        const char* on = std::getenv("KZSF_VR_DEV");
+        if (!on || on[0] != '1') {
+            return std::string();
+        }
+        const char* d = std::getenv("KZSF_VR_DEV_DIR");
+        std::string out = d && d[0] ? d : "C:\\temp\\f2v";
+        if (out.back() != '\\' && out.back() != '/') {
+            out += '\\';
+        }
+        return out;
+    }();
+    return dir.empty() ? std::string() : dir + name;
+}
+struct Dev {
+    std::mutex m;
+    FILE* passlog = nullptr; // open while one frame is logged
+    u32 draw = 0;
+    u32 index = 0;                              // draws seen this frame (the next draw's index)
+    std::vector<std::pair<char, u64>> skip;
+    std::vector<std::pair<u32, u32>> ranges;    // "range a b": draw indices skipped
+    u32 dump = UINT32_MAX;                      // "dump n": that draw's constant buffers to cb_<n>.txt
+    std::chrono::steady_clock::time_point skip_read{}, flag_check{};
+} dev;
+} // namespace
+
+bool DevActive() {
+    static const bool on = !DevPath("x").empty();
+    return on && g.session;
+}
+
+// The display pass (NoteFrameCamera): ends a logged frame, or starts one when the flag file appeared.
+void DevFrame() {
+    if (!DevActive()) {
+        return;
+    }
+    std::scoped_lock lock{dev.m};
+    dev.index = 0;
+    if (dev.passlog) {
+        std::fclose(dev.passlog);
+        dev.passlog = nullptr;
+        Log("pass log written (%u draws)", dev.draw);
+        return;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now - dev.flag_check < std::chrono::milliseconds(500)) {
+        return;
+    }
+    dev.flag_check = now;
+    const std::string flag = DevPath("passlog.flag");
+    if (std::remove(flag.c_str()) == 0) {
+        dev.passlog = std::fopen(DevPath("passlog.txt").c_str(), "w");
+        dev.draw = 0;
+    }
+}
+
+void PassLogDraw(u64 vs, u64 ps, u32 width, u32 height, u32 format, u32 targets, bool depth, bool hidden) {
+    std::scoped_lock lock{dev.m};
+    ++dev.index;
+    if (dev.passlog) {
+        std::fprintf(dev.passlog, "%5u vs %016llx ps %016llx rt %ux%u fmt %u mrt %u depth %d%s\n", dev.draw++,
+                     (unsigned long long)vs, (unsigned long long)ps, width, height, format, targets, int(depth),
+                     hidden ? " HIDDEN" : "");
+    }
+}
+
+bool SkipShader(u64 vs, u64 ps) {
+    std::scoped_lock lock{dev.m};
+    const auto now = std::chrono::steady_clock::now();
+    if (now - dev.skip_read >= std::chrono::seconds(1)) {
+        dev.skip_read = now;
+        dev.skip.clear();
+        dev.ranges.clear();
+        dev.dump = UINT32_MAX;
+        if (FILE* f = std::fopen(DevPath("skip.txt").c_str(), "r")) {
+            char kind[8];
+            while (std::fscanf(f, "%7s", kind) == 1) {
+                if (!std::strcmp(kind, "range")) {
+                    unsigned a = 0, b = 0;
+                    if (std::fscanf(f, "%u %u", &a, &b) == 2) {
+                        dev.ranges.push_back({a, b});
+                    }
+                } else if (!std::strcmp(kind, "dump")) {
+                    unsigned n = 0;
+                    if (std::fscanf(f, "%u", &n) == 1) {
+                        dev.dump = n;
+                    }
+                } else {
+                    unsigned long long h = 0;
+                    if (std::fscanf(f, "%llx", &h) == 1) {
+                        dev.skip.push_back({kind[0], u64(h)});
+                    }
+                }
+            }
+            std::fclose(f);
+        }
+    }
+    const u32 k = dev.index ? dev.index - 1 : 0; // this draw (PassLogDraw counted it)
+    for (const auto& [a, b] : dev.ranges) {
+        if (k >= a && k <= b) {
+            return true;
+        }
+    }
+    for (const auto& [k, h] : dev.skip) {
+        if ((k == 'v' && h == vs) || (k == 'p' && h == ps)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DevBuffer(u32 stage, u32 slot, const float* data, u32 bytes) {
+    std::scoped_lock lock{dev.m};
+    if (dev.dump == UINT32_MAX || dev.index != dev.dump) { // BindBuffers runs before PassLogDraw counts the draw
+        return;
+    }
+    const std::string path = DevPath(("cb_" + std::to_string(dev.dump) + ".txt").c_str());
+    if (FILE* f = std::fopen(path.c_str(), "a")) {
+        std::fprintf(f, "stage %u slot %u bytes %u\n", stage, slot, bytes);
+        for (u32 i = 0; i < bytes / 4; ++i) {
+            std::fprintf(f, "%s%g", i % 8 ? " " : (i ? "\n  " : "  "), data[i]);
+        }
+        std::fprintf(f, "\n");
+        std::fclose(f);
+    }
+}
+
+bool HiddenShader(u64 ps) {
+    static const std::vector<u64> list = [] {
+        std::vector<u64> out;
+        const char* vr = std::getenv("KZSF_VR");
+        const char* hide = std::getenv("KZSF_VR_HIDE_GUN");
+        if (!vr || vr[0] != '1' || (hide && hide[0] == '0')) {
+            return out;
+        }
+        if (const char* e = std::getenv("KZSF_VR_GUN_PS"); e && *e) {
+            for (const char* s = e; *s;) {
+                char* end = nullptr;
+                const u64 v = std::strtoull(s, &end, 16);
+                if (end == s) {
+                    break;
+                }
+                out.push_back(v);
+                s = *end == ',' ? end + 1 : end;
+            }
+        }
+        return out;
+    }();
+    return !list.empty() && g.session && std::find(list.begin(), list.end(), ps) != list.end();
+}
+
+bool ViewModelBuffer(const float* f, u32 bytes) {
+    const float p00 = g.vm_p00.load(std::memory_order_relaxed), p11 = g.vm_p11.load(std::memory_order_relaxed);
+    if (p00 <= 0.f || p11 <= 0.f || bytes < 64 || bytes > 16384 || bytes == 640) {
+        return false;
+    }
+    bool known = false;
+    const u32 sizes = std::min<u32>(g.vm_size_count.load(std::memory_order_relaxed), u32(g.vm_sizes.size()));
+    for (u32 k = 0; k < sizes && !known; ++k) {
+        known = g.vm_sizes[k].load(std::memory_order_relaxed) == bytes;
+    }
+    if (!known && (g.vm_scan_calls.fetch_add(1, std::memory_order_relaxed) & 15) != 0) {
+        return false;
+    }
+    const auto learn = [&] {
+        if (!known) {
+            const u32 k = g.vm_size_count.fetch_add(1, std::memory_order_relaxed);
+            if (k < g.vm_sizes.size()) {
+                g.vm_sizes[k].store(bytes, std::memory_order_relaxed);
+            }
+        }
+    };
+    // The view model's projection (x and y scales five floats apart, zeros between: a 4x4 in either order) in another
+    // buffer: the gun's emissive / forward passes. The world's projection differs (its FOV is the headset's).
+    const u32 n = bytes / 4;
+    for (u32 i = 0; i + 5 < n; i += 4) { // matrices are 16-byte aligned
+        if (std::abs(f[i] - p00) <= 1e-4f * p00 && std::abs(f[i + 5] - p11) <= 1e-4f * p11 && f[i + 1] == 0.f &&
+            f[i + 4] == 0.f) {
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 6) {
+                Log("view-model projection in a %u-byte buffer at float %u: draw hidden", bytes, i);
+            }
+            learn();
+            return true;
+        }
+    }
+    // A matrix premultiplied by the view model's projection (projection x object): its z and w rows keep
+    // z = -m22 w (xyz) and z.w = -m22 w.w + m23. The world's projection has another m23 (near plane 0.4 against 0.02).
+    const float m22 = g.vm_m22.load(std::memory_order_relaxed), m23 = g.vm_m23.load(std::memory_order_relaxed);
+    if (m22 == 0.f || std::abs(m23) < 1e-6f) {
+        return false;
+    }
+    const auto match = [&](const float* z, const float* w, int step) {
+        float wl = 0.f;
+        for (int k = 0; k < 3; ++k) {
+            wl += w[k * step] * w[k * step];
+        }
+        if (wl < 1e-4f || wl > 1e6f) {
+            return false;
+        }
+        for (int k = 0; k < 3; ++k) {
+            if (std::abs(z[k * step] + m22 * w[k * step]) > 1e-3f * std::sqrt(wl)) {
+                return false;
+            }
+        }
+        const float c = z[3 * step] + m22 * w[3 * step];
+        return std::abs(c - m23) <= 0.05f * std::abs(m23);
+    };
+    for (u32 i = 0; i + 16 <= n; i += 4) {
+        const float* m = f + i;
+        if (match(m + 8, m + 12, 1) || match(m + 2, m + 3, 4)) { // rows contiguous, or columns contiguous
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 12) {
+                Log("view-model projection (premultiplied) in a %u-byte buffer at float %u: draw hidden%s", bytes, i,
+                    known ? "" : " (size learned)");
+            }
+            learn();
+            return true;
+        }
+    }
+    return false;
+}
+
 void SetFovCell(float* cell) {
     g.fov_cell.store(cell);
+}
+
+void SetAspectCell(float* cell) {
+    g.aspect_cell.store(cell);
 }
 
 void SubmitFrame(VkSemaphore semaphore, u64 tick) {
@@ -1520,6 +1974,51 @@ void SubmitFrame(VkSemaphore semaphore, u64 tick) {
 
 /// src/probe.c free_camera_visit: the player view's final camera (rows right, forward, up, position; +Z up), turned and moved
 /// by the head before the game derives its view matrices from it. Returns 1 when it changed it.
-extern "C" int gow3gpu_vr_camera(float* matrix, int recenter) {
-    return Vulkan::Vr::ApplyHead(matrix, recenter != 0) ? 1 : 0;
+extern "C" int gow3gpu_vr_camera(float* matrix, int flags) {
+    return Vulkan::Vr::ApplyHead(matrix, flags) ? 1 : 0;
+}
+
+extern "C" void gow3gpu_vr_look(float* x, float* y) {
+    using namespace Vulkan::Vr;
+    if (!g.session || !g.aim) {
+        return;
+    }
+    g.look_calls.fetch_add(1, std::memory_order_relaxed);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    // Only while the head loop runs (the player's camera updated within the last 100 ms): menus keep their input.
+    if (!g.aim_steering.load(std::memory_order_relaxed) ||
+        now - g.apply_at.load() > std::chrono::steady_clock::duration(std::chrono::milliseconds(100)).count()) {
+        return;
+    }
+    if (std::isfinite(*x) && std::isfinite(*y)) {
+        g.user_x.store(*x);
+        g.user_y.store(*y);
+        g.user_at.store(now);
+    }
+    *x = g.cmd_x.load(std::memory_order_relaxed);
+    *y = g.cmd_y.load(std::memory_order_relaxed);
+}
+
+extern "C" int gow3gpu_vr_look_limits(float* limits) {
+    using namespace Vulkan::Vr;
+    if (!g.session || !g.aim) {
+        return 0;
+    }
+    g.speed_heading.store(limits[3]);
+    g.speed_pitch.store(limits[7]);
+    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    if (!g.aim_steering.load(std::memory_order_relaxed) ||
+        now - g.apply_at.load() > std::chrono::steady_clock::duration(std::chrono::milliseconds(100)).count()) {
+        return 0;
+    }
+    // While the head steers: the turn speeds raised (a head turn is faster than a stick's) and no acceleration ramp.
+    limits[3] *= 6.f;
+    limits[7] *= 6.f;
+    limits[4] *= 300.f;
+    limits[8] *= 300.f;
+    return 1;
+}
+
+extern "C" void gow3gpu_vr_aspect_register(float* cell) {
+    Vulkan::Vr::SetAspectCell(cell);
 }

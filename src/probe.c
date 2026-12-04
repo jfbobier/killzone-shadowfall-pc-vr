@@ -938,7 +938,7 @@ static ABI void free_camera_visit(uintptr_t view, uintptr_t refresh) {
     }
     runtime_pad_free_camera(free_camera.active);
     /* VR: the head turns the camera the game is about to use (F10 recentres when the free camera is off). */
-    gow3gpu_vr_camera(pose, !free_camera.active && (keys & 2));
+    gow3gpu_vr_camera(pose, (!free_camera.active && (keys & 2) ? 1 : 0) | (free_camera.active ? 2 : 0));
     ((ABI void (*)(uintptr_t))refresh)(view);
 }
 #endif
@@ -999,6 +999,20 @@ static void install_ultrawide(Segment *segments, uint64_t count, uint64_t size) 
     if (!gow3_ultrawide_build_stub(stub, (uintptr_t)stub, (uintptr_t)(image + at), k)) {
         printf("Ultrawide: unavailable (stub outside relative range)\n");
         return;
+    }
+    if (vr && vr[0] == '1') {
+        /* VR: the factor is read from a writable cell (a hook page: in rel32 range), so the headset's own aspect can be
+         * set once the runtime reports its field of view. The stub's "vmulss xmm3,xmm3,[rip+k]" (c5 e2 59 1d, at +5)
+         * gets its displacement (at +9, relative to +13) pointed at the cell. */
+        static const unsigned char vmulss[4] = {0xc5, 0xe2, 0x59, 0x1d};
+        float *cell = hook_page();
+        *cell = k;
+        const int64_t d = (int64_t)(uintptr_t)cell - (int64_t)(uintptr_t)(stub + 13);
+        if (!memcmp(stub + 5, vmulss, 4) && d >= INT32_MIN && d <= INT32_MAX) {
+            const int32_t rel = (int32_t)d;
+            memcpy(stub + 9, &rel, 4);
+            gow3gpu_vr_aspect_register(cell);
+        }
     }
     protect(stub, page_size, 5);
     if (!install_jump(at, GOW3_ULTRAWIDE_HOOK_LENGTH, stub)) {
