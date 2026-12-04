@@ -34,7 +34,8 @@ verified in an OpenXR simulator.
 ## Install (players)
 
 1. Install the port (v0.8.x) and check that it plays (flat).
-2. Unzip `KZSF-VR-*.zip`. Copy `Play Killzone VR.bat` and the `vr` folder into the port's `Launcher` folder, next to
+2. Download the latest `KZSF-VR-*.zip` from the [releases](https://github.com/jfbobier/killzone-shadowfall-pc-vr/releases)
+   and unzip it. Copy `Play Killzone VR.bat` and the `vr` folder into the port's `Launcher` folder, next to
    `Killzone Shadow Fall.exe`.
 3. In the launcher, set Graphics > Render resolution to 4K (or 1800p / 1440p) and the resolution method (Advanced) to
    "Classic": the game then renders at that resolution itself (FSR / DLSS are switched off in VR).
